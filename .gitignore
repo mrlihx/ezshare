@@ -1,0 +1,5 @@
+/dist/
+/ezshare
+/ezshare.exe
+*.log
+.DS_Store

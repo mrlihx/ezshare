@@ -1,0 +1,126 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # Linux 与 Windows：纯 Go，不需要 cgo
+  build-unix:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64, out: ezshare-linux-amd64 }
+          - { goos: linux, goarch: arm64, out: ezshare-linux-arm64 }
+          - { goos: windows, goarch: amd64, out: ezshare-windows-amd64.exe }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 取版本号
+        id: ver
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=1.0.0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 编译 ${{ matrix.out }}
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          LDFLAGS="-s -w -X ezshare/internal/server.Version=${{ steps.ver.outputs.version }}"
+          # Windows 只要托盘版本，去掉控制台窗口
+          if [ "$GOOS" = "windows" ]; then
+            LDFLAGS="$LDFLAGS -H windowsgui"
+          fi
+          mkdir -p dist
+          go build -trimpath -ldflags "$LDFLAGS" -o "dist/${{ matrix.out }}" ./cmd/ezshare
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.out }}
+          path: dist/${{ matrix.out }}
+          if-no-files-found: error
+
+  # macOS：托盘依赖 Cocoa(cgo)，两种架构交叉编译后各自打成 dmg
+  build-macos:
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goarch: arm64, arch_tag: arm64, clang_arch: arm64 }
+          - { goarch: amd64, arch_tag: amd64, clang_arch: x86_64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 取版本号
+        id: ver
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=1.0.0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 编译 macOS ${{ matrix.arch_tag }}
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "1"
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # 显式指定 clang 的目标架构，这样 arm64/Intel runner 都能编出两种产物
+          CC="clang -arch ${{ matrix.clang_arch }}" \
+            go build -trimpath \
+            -ldflags "-s -w -X ezshare/internal/server.Version=${{ steps.ver.outputs.version }}" \
+            -o dist/ezshare ./cmd/ezshare
+
+      - name: 打包 .app 与 dmg
+        run: |
+          set -euo pipefail
+          V="${{ steps.ver.outputs.version }}"
+          VERSION="$V" OUT_DIR=dist ./packaging/macapp.sh dist/ezshare
+          ./packaging/make-dmg.sh "dist/ezshare.app" "$V" "dist/ezshare-$V-macos-${{ matrix.arch_tag }}.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ezshare-macos-${{ matrix.arch_tag }}
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  release:
+    needs: [build-unix, build-macos]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 打出文件清单
+        run: ls -lh dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
